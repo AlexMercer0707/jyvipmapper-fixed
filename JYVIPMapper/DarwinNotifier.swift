@@ -33,22 +33,50 @@ class DarwinNotifier {
         return done
     }
 
-    /// 按进程名发 SIGTERM（越狱环境下通常能打到 daemon / cfprefsd）
+    /// 当前可见的全部进程 pid。iOS 的 libproc 头文件不在公开 SDK 里，
+    /// 这里直接用 sysctl(KERN_PROC) 读 kinfo_proc 表，只依赖 Darwin 模块。
+    static func allPids() -> [pid_t] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        // 第一次只取长度
+        if sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) != 0 || size <= 0 {
+            return []
+        }
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count + 8)
+        size = procs.count * MemoryLayout<kinfo_proc>.stride
+        if sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) != 0 {
+            return []
+        }
+        let n = size / MemoryLayout<kinfo_proc>.stride
+        var pids: [pid_t] = []
+        pids.reserveCapacity(n)
+        for i in 0..<n {
+            let pid = procs[i].kp_proc.p_pid
+            if pid > 1 { pids.append(pid) }
+        }
+        return pids
+    }
+
+    /// 按进程名（kinfo_proc 里的 comm，16 字节）给命中进程发 SIGTERM，返回命中列表
     static func signalByName(_ keyword: String) -> [String] {
         var hit: [String] = []
-        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard count > 0 else { return hit }
-        let n = Int(count) / MemoryLayout<pid_t>.size
-        var pids = [pid_t](repeating: 0, count: n)
-        let got = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(n * MemoryLayout<pid_t>.size))
-        let cnt = Int(got) / MemoryLayout<pid_t>.size
-        for i in 0..<cnt {
-            let pid = pids[i]
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        if sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) != 0 || size <= 0 { return hit }
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count + 8)
+        size = procs.count * MemoryLayout<kinfo_proc>.stride
+        if sysctl(&mib, UInt32(mib.count), &procs, &size, nil, 0) != 0 { return hit }
+        let n = size / MemoryLayout<kinfo_proc>.stride
+        for i in 0..<n {
+            let pid = procs[i].kp_proc.p_pid
             if pid <= 1 { continue }
-            var buf = [CChar](repeating: 0, count: 256)
-            let len = proc_name(pid, &buf, UInt32(buf.count))
-            if len <= 0 { continue }
-            let name = String(cString: buf)
+            // p_comm 是固定长度 C 字符数组（16 字节）
+            let name = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw -> String in
+                let bytes = raw.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
             if name.contains(keyword) {
                 hit.append("\(name)(\(pid))")
                 _ = kill(pid, SIGTERM)
@@ -60,25 +88,7 @@ class DarwinNotifier {
     /// 给 daemon 发 SIGTERM，让 launchd 按 KeepAlive 重新拉起。
     /// iOS 不允许 App fork/exec 子进程（popen/NSTask 都不可用），只能走信号这条正路。
     static func restartDaemon() -> String {
-        var found: [String] = []
-        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard count > 0 else { return "proc_listpids 失败" }
-        let n = Int(count) / MemoryLayout<pid_t>.size
-        var pids = [pid_t](repeating: 0, count: n)
-        let got = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(n * MemoryLayout<pid_t>.size))
-        let cnt = Int(got) / MemoryLayout<pid_t>.size
-        for i in 0..<cnt {
-            let pid = pids[i]
-            if pid <= 1 { continue }
-            var buf = [CChar](repeating: 0, count: 256)
-            let len = proc_name(pid, &buf, UInt32(buf.count))
-            if len <= 0 { continue }
-            let name = String(cString: buf)
-            if name.contains("ldysdaemon") {
-                found.append("\(name)(\(pid))")
-                _ = kill(pid, SIGTERM)
-            }
-        }
+        let found = signalByName("ldysdaemon")
         if found.isEmpty {
             return "未发现 ldysdaemon 进程（可能名字不同或没在跑）"
         }
