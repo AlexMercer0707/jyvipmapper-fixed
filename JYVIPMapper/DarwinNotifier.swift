@@ -39,21 +39,17 @@ class DarwinNotifier {
         return out.isEmpty ? "已执行重启命令" : out
     }
 
-    /// 直接运行 shell；TrollStore App 沙盒里通常无权限，需要越狱授权
+    /// 直接运行 shell；用 C 的 popen 实现，iOS 上 Foundation.Process 不可用
     @discardableResult
     static func shell(_ command: String) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", command]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        } catch {
-            return "exec error: \(error.localizedDescription)"
+        guard let fp = popen(command, "r") else { return "popen failed" }
+        var out = ""
+        var buf = [CChar](repeating: 0, count: 4096)
+        while fgets(&buf, Int32(buf.count), fp) != nil {
+            out += String(cString: buf)
         }
+        pclose(fp)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
