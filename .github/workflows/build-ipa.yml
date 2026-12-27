@@ -1,0 +1,81 @@
+name: build-jyvipmapper-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+
+      - name: Archive (unsigned)
+        shell: bash
+        run: |
+          set -e -o pipefail
+          xcodebuild archive \
+            -project JYVIPMapper.xcodeproj \
+            -scheme JYVIPMapper \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.jy.vipmapper 2>&1 | tail -n 80
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -e
+          APP=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -n 1)
+          if [ -z "$APP" ]; then echo "no .app in archive"; exit 1; fi
+          echo "app: $APP"
+          ls -la "$APP"
+          WORK="$RUNNER_TEMP/pkg"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/Payload"
+          cp -R "$APP" "$WORK/Payload/"
+          cd "$WORK"
+          zip -qry "$GITHUB_WORKSPACE/jyvipmapper-fixed-unsigned.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          ls -lh jyvipmapper-fixed-unsigned.ipa
+          shasum -a 256 jyvipmapper-fixed-unsigned.ipa
+          unzip -l jyvipmapper-fixed-unsigned.ipa | head -n 20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jyvipmapper-fixed-unsigned
+          path: jyvipmapper-fixed-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -e
+          TAG="ipa-$(date +%Y%m%d-%H%M%S)-r${{ github.run_number }}"
+          gh release create "$TAG" jyvipmapper-fixed-unsigned.ipa \
+            --title "jyvipmapper-fixed $TAG" \
+            --notes "Unsigned IPA built from ${{ github.sha }} (iOS 15.0 deployment target)"
+          echo "release: $TAG"
