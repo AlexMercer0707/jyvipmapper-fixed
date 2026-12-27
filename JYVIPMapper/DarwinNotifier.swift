@@ -33,23 +33,55 @@ class DarwinNotifier {
         return done
     }
 
-    /// 清理并拉起 daemon（需要越狱环境；失败会把错误写进日志）
-    static func restartDaemon() -> String {
-        let out = shell("/usr/bin/killall -9 ldysdaemon 2>&1; /bin/launchctl kickstart -k system/com.zjx.ldysdaemon 2>&1; /bin/launchctl kickstart -k system/com.zjx.ldysdaemon.xpc 2>&1")
-        return out.isEmpty ? "已执行重启命令" : out
+    /// 按进程名发 SIGTERM（越狱环境下通常能打到 daemon / cfprefsd）
+    static func signalByName(_ keyword: String) -> [String] {
+        var hit: [String] = []
+        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard count > 0 else { return hit }
+        let n = Int(count) / MemoryLayout<pid_t>.size
+        var pids = [pid_t](repeating: 0, count: n)
+        let got = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(n * MemoryLayout<pid_t>.size))
+        let cnt = Int(got) / MemoryLayout<pid_t>.size
+        for i in 0..<cnt {
+            let pid = pids[i]
+            if pid <= 1 { continue }
+            var buf = [CChar](repeating: 0, count: 256)
+            let len = proc_name(pid, &buf, UInt32(buf.count))
+            if len <= 0 { continue }
+            let name = String(cString: buf)
+            if name.contains(keyword) {
+                hit.append("\(name)(\(pid))")
+                _ = kill(pid, SIGTERM)
+            }
+        }
+        return hit
     }
 
-    /// 直接运行 shell；用 C 的 popen 实现，iOS 上 Foundation.Process 不可用
-    @discardableResult
-    static func shell(_ command: String) -> String {
-        guard let fp = popen(command, "r") else { return "popen failed" }
-        var out = ""
-        var buf = [CChar](repeating: 0, count: 4096)
-        while fgets(&buf, Int32(buf.count), fp) != nil {
-            out += String(cString: buf)
+    /// 给 daemon 发 SIGTERM，让 launchd 按 KeepAlive 重新拉起。
+    /// iOS 不允许 App fork/exec 子进程（popen/NSTask 都不可用），只能走信号这条正路。
+    static func restartDaemon() -> String {
+        var found: [String] = []
+        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard count > 0 else { return "proc_listpids 失败" }
+        let n = Int(count) / MemoryLayout<pid_t>.size
+        var pids = [pid_t](repeating: 0, count: n)
+        let got = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(n * MemoryLayout<pid_t>.size))
+        let cnt = Int(got) / MemoryLayout<pid_t>.size
+        for i in 0..<cnt {
+            let pid = pids[i]
+            if pid <= 1 { continue }
+            var buf = [CChar](repeating: 0, count: 256)
+            let len = proc_name(pid, &buf, UInt32(buf.count))
+            if len <= 0 { continue }
+            let name = String(cString: buf)
+            if name.contains("ldysdaemon") {
+                found.append("\(name)(\(pid))")
+                _ = kill(pid, SIGTERM)
+            }
         }
-        pclose(fp)
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if found.isEmpty {
+            return "未发现 ldysdaemon 进程（可能名字不同或没在跑）"
+        }
+        return "已向 \(found.joined(separator: ", ")) 发送 SIGTERM，等待 launchd 拉起"
     }
 }
-

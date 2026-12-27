@@ -47,9 +47,10 @@ class PlistPatcher {
             dict["loginToken"] = token
             dict["username"] = "VIP_USER"
             dict["activationCode"] = "MAPPED"
-            if dict.write(toFile: path, atomically: true) {
-                // 通知 cfprefsd 丢弃缓存，否则 daemon 可能读到旧值
-                DarwinNotifier.shell("/usr/bin/killall -9 cfprefsd 2>/dev/null")
+            // 直接覆盖写（不用 atomically，避免临时文件替换被沙盒挡住）
+            if NSDictionary(dictionary: dict).write(toFile: path, atomically: false) {
+                // 通知 cfprefsd 丢弃缓存：iOS 不允许 App 调 killall，用 SIGTERM 打 cfprefsd
+                DarwinNotifier.signalByName("cfprefsd")
                 return (true, path, "")
             } else {
                 lastErr = "写入失败(权限或沙盒限制): \(path)"
